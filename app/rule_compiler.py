@@ -10,6 +10,7 @@ import time
 from typing import Any, Awaitable, Callable
 
 from app.config import Settings, get_settings
+from app.rag import KeywordRetriever, _split_rows
 from app.rule_engine import (
     VALID_DECISIONS,
     VALID_OPERATORS,
@@ -255,6 +256,64 @@ Output entries:
 ]"""
 
 
+
+def _section(start: str, end: str) -> str:
+    return SYSTEM_PROMPT[SYSTEM_PROMPT.index(start) : SYSTEM_PROMPT.index(end)]
+
+
+_CORE_PROMPT = SYSTEM_PROMPT[: SYSTEM_PROMPT.index("=== COMPLETE KEYWORD TABLE")]
+_EVENT_ROWS = _split_rows(_section("Event fields (read", "Built-in facts:"))
+_BUILTIN_ROWS = _split_rows(_section("Built-in facts:", "Features (ONLY"))
+_FEATURE_ROWS = _split_rows(_section("Features (ONLY", "=== FEW-SHOT"))
+_FEWSHOT_1 = _section("=== FEW-SHOT", "Example 2")
+_RETRIEVER = KeywordRetriever(_EVENT_ROWS, _BUILTIN_ROWS, _FEATURE_ROWS)
+ALL_KEYWORDS: frozenset[str] = frozenset(_EVENT_ROWS) | frozenset(_BUILTIN_ROWS) | frozenset(_FEATURE_ROWS)
+
+
+def build_rag_prompt(rule_texts: list[str]) -> tuple[str, frozenset[str]]:
+    """System prompt holding only the keyword rows retrieved for these texts (+ the rows sent)."""
+    events, features = _RETRIEVER.retrieve(rule_texts)
+    lines = [
+        _CORE_PROMPT,
+        "=== RETRIEVED KEYWORD TABLE (§2, the rows relevant to these rules) ===",
+        "If a phrase matches none of these rows, it names something the table does not define: "
+        "emit \"unknown.<snake_case_slug>\".",
+        "Event fields (read from current event):",
+        *(_EVENT_ROWS[k] for k in events),
+        "",
+        "Built-in facts:",
+        *_BUILTIN_ROWS.values(),
+        "",
+        "Features (pay close attention to window, key, filter, and include-current vs exclude-current):",
+        *(_FEATURE_ROWS[k] for k in features),
+        "",
+        _FEWSHOT_1,
+    ]
+    return "\n".join(lines), frozenset(events) | frozenset(_BUILTIN_ROWS) | frozenset(features)
+
+
+def _ast_facts(node: Any) -> set[str]:
+    if type(node) is not dict:
+        return set()
+    if "fact" in node:
+        return {node["fact"]} if type(node["fact"]) is str else set()
+    out: set[str] = set()
+    for key in ("all", "any"):
+        for child in node.get(key) or []:
+            out |= _ast_facts(child)
+    if "not" in node:
+        out |= _ast_facts(node["not"])
+    return out
+
+
+def _default_reasoning_effort(model: str) -> str | None:
+    if "gpt-oss" in model:
+        return "low"
+    if "qwen3" in model:
+        return "none"
+    return None
+
+
 def validate_condition_ast(node: Any, depth: int = 1) -> None:
     """Validate an AST condition node strictly; raise ValueError on any invalid structure."""
     if depth > 5:
@@ -401,6 +460,18 @@ class RuleCompiler:
         self._custom_llm_caller = llm_caller
         self._gemini_client: Any = None
         self._openai_client: Any = None
+        self._blocked_until: dict[str, float] = {}  # model -> monotonic time its 429 clears
+
+    @property
+    def models(self) -> list[str]:
+        return [self.settings.llm_model, *self.settings.llm_fallback_models]
+
+    def _reasoning_effort(self, model: str) -> str | None:
+        raw = self.settings.llm_reasoning_effort
+        if raw and "=" in raw:
+            pairs = dict(p.split("=", 1) for p in raw.split(",") if "=" in p)
+            return pairs.get(model) or _default_reasoning_effort(model)
+        return raw or _default_reasoning_effort(model)
 
     @staticmethod
     def hash_rule_text(text: str) -> str:
@@ -417,18 +488,18 @@ class RuleCompiler:
         if self._openai_client is None:
             from openai import AsyncOpenAI
 
-            kwargs: dict[str, Any] = {"api_key": self.settings.llm_api_key}
+            # No SDK-level retries: a 429 must move on to the next model at once, not sleep.
+            kwargs: dict[str, Any] = {"api_key": self.settings.llm_api_key, "max_retries": 0}
             if self.settings.llm_base_url:
                 kwargs["base_url"] = self.settings.llm_base_url
             self._openai_client = AsyncOpenAI(**kwargs)
         return self._openai_client
 
-    async def _call_llm(self, messages: list[dict[str, str]]) -> str:
+    async def _call_llm(self, messages: list[dict[str, str]], model: str | None = None) -> str:
         if not self.settings.llm_api_key and self._custom_llm_caller is None:
             raise CompilationFailedError("LLM_API_KEY is not configured")
 
         if self._custom_llm_caller is not None:
-            prompt_payload = messages[-1]["content"]
             correction = messages[-1]["content"] if len(messages) > 2 else None
             return await self._custom_llm_caller(messages, correction)
 
@@ -439,13 +510,13 @@ class RuleCompiler:
             client = self._get_gemini_client()
             user_text = "\n\n".join(m["content"] for m in messages if m["role"] != "system")
             config = types.GenerateContentConfig(
-                system_instruction=SYSTEM_PROMPT,
+                system_instruction=messages[0]["content"],
                 temperature=0.0,
                 response_mime_type="application/json",
                 thinking_config=types.ThinkingConfig(thinking_budget=0),
             )
             resp = await client.aio.models.generate_content(
-                model=self.settings.llm_model,
+                model=model or self.settings.llm_model,
                 contents=user_text,
                 config=config,
             )
@@ -453,11 +524,16 @@ class RuleCompiler:
 
         # OpenAI / OpenRouter / Groq compatible
         client = self._get_openai_client()
+        model = model or self.settings.llm_model
+        effort = self._reasoning_effort(model)
+        n_rules = max(1, messages[1]["content"].count('"id"'))
         resp = await client.chat.completions.create(
-            model=self.settings.llm_model,
+            model=model,
             messages=messages,
             temperature=0.0,
             response_format={"type": "json_object"},
+            max_completion_tokens=1000 + 400 * n_rules,
+            extra_body={"reasoning_effort": effort} if effort else None,
         )
         return resp.choices[0].message.content or ""
 
@@ -472,14 +548,17 @@ class RuleCompiler:
         enabled_rules = [r for r in raw_rules if r.get("enabled") is True]
         uncached: list[dict[str, Any]] = []
         rule_hashes: dict[str, str] = {}
+        pending_hashes: set[str] = set()
 
         for r in enabled_rules:
             h = self.hash_rule_text(r["text"])
             rule_hashes[r["id"]] = h
-            if h not in self._cache and all(u["id"] != r["id"] for u in uncached):
-                # Also avoid duplicate LLM work if two rules in same batch share exact text
-                if not any(self.hash_rule_text(u["text"]) == h for u in uncached):
-                    uncached.append(r)
+            # Skip cached texts and texts (or ids) already queued in this batch.
+            if h not in self._cache and h not in pending_hashes and not any(
+                u["id"] == r["id"] for u in uncached
+            ):
+                pending_hashes.add(h)
+                uncached.append(r)
 
         if uncached:
             await self._compile_uncached_batch(uncached, rule_hashes)
@@ -507,6 +586,104 @@ class RuleCompiler:
             rules=compiled_list,
         )
 
+    async def _attempt(
+        self, messages: list[dict[str, str]], uncached: list[dict[str, Any]], start: int
+    ) -> tuple[str, dict[str, dict[str, Any]]]:
+        """Call models[start:] in order, skipping rate-limited ones; validate the answer.
+
+        If every model is rate-limited, sleep until the first one frees up and try again;
+        the caller's wait_for() bounds the total time spent here.
+        """
+        models = self.models
+        order = models[start:] + models[:start]
+        while True:
+            for model in order:
+                if self._blocked_until.get(model, 0.0) > time.monotonic():
+                    continue
+                try:
+                    raw = await self._call_llm(messages, model)
+                except Exception as exc:  # noqa: BLE001
+                    if getattr(exc, "status_code", None) != 429:
+                        raise
+                    retry_after = 5.0
+                    try:
+                        retry_after = float(exc.response.headers.get("retry-after", retry_after))  # type: ignore[attr-defined]
+                    except (AttributeError, TypeError, ValueError):
+                        pass
+                    self._blocked_until[model] = time.monotonic() + retry_after
+                    logger.warning("Model %s rate-limited for %.1fs; trying next", model, retry_after)
+                    continue
+                try:
+                    return raw, validate_and_normalize_compiled_batch(raw, uncached)
+                except ValueError as exc:
+                    exc.raw_response = raw  # type: ignore[attr-defined]  # fed back on retry
+                    raise
+            wait = min(self._blocked_until.get(m, 0.0) for m in order) - time.monotonic()
+            logger.warning("All LLM models rate-limited; waiting %.1fs", max(wait, 0.0))
+            await asyncio.sleep(max(wait, 0.05))
+
+    async def _hedged_attempt(
+        self, messages: list[dict[str, str]], uncached: list[dict[str, Any]]
+    ) -> tuple[str, dict[str, dict[str, Any]]]:
+        """Call the primary model; if it is slow, race the hedge model and keep the first valid answer."""
+        hedge = self.settings.llm_hedge_delay_s > 0 and len(self.models) > 1
+        if not hedge or self._custom_llm_caller is not None:
+            return await self._attempt(messages, uncached, 0)
+
+        tasks = {asyncio.create_task(self._attempt(messages, uncached, 0))}
+        try:
+            done, _ = await asyncio.wait(tasks, timeout=self.settings.llm_hedge_delay_s)
+            if not done or next(iter(done)).exception() is not None:
+                logger.info("Primary model slow or failed; hedging with %s", self.models[1])
+                tasks.add(asyncio.create_task(self._attempt(messages, uncached, 1)))
+            last_exc: BaseException | None = None
+            pending = tasks
+            while pending:
+                done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+                for t in done:
+                    if t.exception() is None:
+                        return t.result()
+                    last_exc = t.exception()
+            assert last_exc is not None
+            raise last_exc
+        finally:
+            for t in tasks:
+                if not t.done():
+                    t.cancel()
+
+    async def _escalate_misses(
+        self,
+        compiled_by_id: dict[str, dict[str, Any]],
+        uncached: list[dict[str, Any]],
+        offered: frozenset[str],
+        deadline: float,
+    ) -> None:
+        """Re-check, with the full keyword table, rules that read a keyword retrieval did not offer.
+
+        A rule may legitimately name something undefined (-> unknown.*), but it may also mean
+        retrieval missed the right row; the full-table pass settles which. Best effort only:
+        on any failure or lack of time the RAG answer stands.
+        """
+        suspects = [
+            r for r in uncached
+            if any(f not in offered for f in _ast_facts(compiled_by_id[r["id"]]["when"]))
+        ]
+        remaining = deadline - time.monotonic()
+        if not suspects or remaining < 1.0:
+            return
+        payload = [{"id": r["id"], "text": r["text"]} for r in suspects]
+        messages = [
+            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "user", "content": "Compile each rule in this JSON array into the exact Night Watch AST JSON.\n"
+             + json.dumps(payload, ensure_ascii=False)},
+        ]
+        try:
+            _raw, fixed = await asyncio.wait_for(self._attempt(messages, suspects, 0), timeout=remaining)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Full-table escalation failed, keeping RAG result: %s", exc)
+            return
+        compiled_by_id.update(fixed)
+
     async def _compile_uncached_batch(
         self,
         uncached: list[dict[str, Any]],
@@ -517,8 +694,12 @@ class RuleCompiler:
             "Compile each rule in this JSON array into the exact Night Watch AST JSON.\n"
             + json.dumps(payload, ensure_ascii=False)
         )
+        if self.settings.rag_enabled:
+            system_prompt, offered = build_rag_prompt([r["text"] for r in uncached])
+        else:
+            system_prompt, offered = SYSTEM_PROMPT, ALL_KEYWORDS
         messages: list[dict[str, str]] = [
-            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "system", "content": system_prompt},
             {"role": "user", "content": user_msg},
         ]
 
@@ -532,15 +713,19 @@ class RuleCompiler:
             call_timeout = min(self.settings.compiler_call_timeout_s, remaining)
             raw_resp: str | None = None
             try:
-                raw_resp = await asyncio.wait_for(self._call_llm(messages), timeout=call_timeout)
-                compiled_by_id = validate_and_normalize_compiled_batch(raw_resp, uncached)
+                raw_resp, compiled_by_id = await asyncio.wait_for(
+                    self._hedged_attempt(messages, uncached), timeout=call_timeout
+                )
+                if offered is not ALL_KEYWORDS:
+                    await self._escalate_misses(compiled_by_id, uncached, offered, deadline)
                 for r in uncached:
                     self._cache[rule_hashes[r["id"]]] = compiled_by_id[r["id"]]
                 return
             except CompilationFailedError:
                 raise
             except (asyncio.TimeoutError, Exception) as exc:
-                last_error = str(exc)
+                last_error = str(exc) or type(exc).__name__
+                raw_resp = raw_resp or getattr(exc, "raw_response", None)
                 logger.warning("Rule compilation attempt %d failed: %s", attempt + 1, last_error)
                 if attempt < self.settings.compiler_max_retries:
                     messages.append({"role": "assistant", "content": raw_resp or "{}"})

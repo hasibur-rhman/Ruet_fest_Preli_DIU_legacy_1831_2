@@ -1,0 +1,39 @@
+# Render Blueprint: Dashboard -> New -> Blueprint -> pick this repo.
+# Single worker on purpose: all session state lives in this one process's memory.
+services:
+  - type: web
+    name: night-watch-api
+    runtime: python
+    # "starter" never sleeps. The free plan spins down after 15 idle minutes, and a cold
+    # start (~30-60 s) on a SESSION_START would blow the grader's 8 s request timeout.
+    plan: starter
+    region: singapore
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT --workers 1
+    healthCheckPath: /health
+    autoDeploy: false   # contest rule: no redeploys after 10 PM
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.12.8
+      - key: LLM_PROVIDER
+        value: openai
+      - key: LLM_BASE_URL
+        value: https://api.groq.com/openai/v1
+      - key: LLM_MODEL
+        value: openai/gpt-oss-120b
+      - key: LLM_FALLBACK_MODELS
+        value: openai/gpt-oss-20b,qwen/qwen3.8-27b
+      - key: LLM_HEDGE_DELAY_S
+        value: "1.5"
+      - key: RAG_ENABLED
+        value: "true"
+      - key: COMPILER_TOTAL_TIMEOUT_S
+        value: "6.5"
+      - key: COMPILER_CALL_TIMEOUT_S
+        value: "4.5"
+      - key: COMPILER_MAX_RETRIES
+        value: "1"
+      - key: LOG_LEVEL
+        value: INFO
+      - key: LLM_API_KEY
+        sync: false   # secret: you paste it in the Render dashboard; never committed

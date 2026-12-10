@@ -2,15 +2,13 @@
 
 from __future__ import annotations
 
+import json
+from bisect import bisect_left, bisect_right
 from dataclasses import dataclass
 from datetime import date
 from typing import Any, Callable
 
-from app.validation import (
-    MONEY_OUT_TYPES,
-    is_strict_int,
-    timestamp_to_epoch_seconds,
-)
+from app.validation import MONEY_OUT_TYPES, is_strict_int
 
 # All 36 event.* keywords defined in Rule Language §2
 KNOWN_EVENT_FIELDS: frozenset[str] = frozenset({
@@ -497,10 +495,8 @@ def _build_feature_registry() -> dict[str, FeatureSpec]:
             default=None,
         ),
     ]
-    # Note: f.out_sum_30m_inc appeared once in the include_current block; deduplicate safely
-    registry: dict[str, FeatureSpec] = {}
-    for spec in specs:
-        registry[spec.name] = spec
+    registry = {spec.name: spec for spec in specs}
+    assert len(registry) == len(specs), "duplicate feature name"
     return registry
 
 
@@ -509,13 +505,96 @@ KNOWN_FEATURES: frozenset[str] = frozenset(FEATURE_REGISTRY.keys())
 KNOWN_FACTS_AND_FEATURES: frozenset[str] = BUILTIN_FACTS | KNOWN_FEATURES
 
 
+# Every distinct key path used by a feature (plus the BENEFICIARY_ADD lookup key).
+_INDEX_KEY_PATHS: tuple[tuple[str, ...], ...] = tuple(
+    sorted({spec.key_path for spec in FEATURE_REGISTRY.values()})
+)
+_KEY_BENEFICIARY = ("beneficiary", "account_id")
+
+
+def _typed_key(val: Any) -> tuple[type, Any]:
+    """Hashable key that keeps JSON types distinct (e.g. 1 vs True vs "1")."""
+    try:
+        hash(val)
+    except TypeError:
+        # Unhashable (list/dict) keys can only appear in unvalidated optional fields.
+        return (type(val), json.dumps(val, sort_keys=True, ensure_ascii=False))
+    return (type(val), val)
+
+
+class _Bucket:
+    """Events sharing one (event type, key path, key value): seq order + ts-sorted order."""
+
+    __slots__ = ("by_seq", "ts_keys", "by_ts")
+
+    def __init__(self) -> None:
+        self.by_seq: list[HistoryEntry] = []
+        self.ts_keys: list[int] = []
+        self.by_ts: list[HistoryEntry] = []
+
+    def add(self, entry: HistoryEntry) -> None:
+        self.by_seq.append(entry)
+        ts = entry.ts_epoch
+        if not self.ts_keys or self.ts_keys[-1] <= ts:  # common case: timestamps ascend
+            self.ts_keys.append(ts)
+            self.by_ts.append(entry)
+        else:
+            i = bisect_right(self.ts_keys, ts)
+            self.ts_keys.insert(i, ts)
+            self.by_ts.insert(i, entry)
+
+    def in_window(self, start: int, end: int) -> list[HistoryEntry]:
+        """Entries with start <= ts_epoch <= end."""
+        return self.by_ts[bisect_left(self.ts_keys, start) : bisect_right(self.ts_keys, end)]
+
+
+_EMPTY_BUCKET = _Bucket()
+
+
+class History:
+    """Append-only processed-event history with per-(type, key) indexes.
+
+    Feature lookups touch only events of the relevant type and key, and windowed
+    aggregates use binary search over timestamps, so per-event cost no longer grows
+    with total session length.
+    """
+
+    def __init__(self) -> None:
+        self.entries: list[HistoryEntry] = []
+        self._buckets: dict[tuple[str, tuple[str, ...], tuple[type, Any]], _Bucket] = {}
+
+    def __len__(self) -> int:
+        return len(self.entries)
+
+    def __iter__(self):
+        return iter(self.entries)
+
+    def append(self, entry: HistoryEntry) -> None:
+        self.entries.append(entry)
+        ev = entry.event
+        etype = ev.get("type")
+        paths = _INDEX_KEY_PATHS + (_KEY_BENEFICIARY,) if etype == "BENEFICIARY_ADD" else _INDEX_KEY_PATHS
+        for path in paths:
+            key = _get_nested(ev, path)
+            if key is None:
+                continue
+            bkey = (etype, path, _typed_key(key))
+            bucket = self._buckets.get(bkey)
+            if bucket is None:
+                bucket = self._buckets[bkey] = _Bucket()
+            bucket.add(entry)
+
+    def bucket(self, etype: str, path: tuple[str, ...], typed_key: tuple[type, Any]) -> _Bucket:
+        return self._buckets.get((etype, path, typed_key), _EMPTY_BUCKET)
+
+
 def compute_builtin_fact(
     name: str,
     event: dict[str, Any],
     curr_ts_epoch: int,
     account_balance: int | None,
     confirmed_fraud_payees: set[str],
-    history: list[HistoryEntry],
+    history: History,
 ) -> Any:
     """Compute one of the 8 built-in facts for the current event."""
     etype = event.get("type")
@@ -530,7 +609,7 @@ def compute_builtin_fact(
         return int(event["ts"][11:13])
 
     if name == "txn.geo_is_home":
-        if not is_money_out or "geo" not in event or event["geo"] is None:
+        if not is_money_out or event.get("geo") is None:
             return None
         home_geo = _get_nested(event, ("customer", "home_geo"))
         if home_geo is None:
@@ -540,139 +619,95 @@ def compute_builtin_fact(
     if name == "txn.amount_pct_of_monthly_avg":
         if not is_money_out:
             return None
-        amount = event["amount"]
-        avg_monthly_out = event["customer"]["avg_monthly_out"]
-        return (amount * 100) // max(1, avg_monthly_out)
+        return (event["amount"] * 100) // max(1, event["customer"]["avg_monthly_out"])
+
+    if etype != "TRANSFER":
+        return None  # every remaining fact is TRANSFER-only
 
     if name == "counterparty.is_new":
-        if etype != "TRANSFER":
-            return None
         return event["counterparty"]["first_seen"] is None
 
     if name == "counterparty.first_seen_days":
-        if etype != "TRANSFER":
-            return None
         first_seen = event["counterparty"]["first_seen"]
         if first_seen is None:
             return None
-        event_date = date.fromisoformat(event["ts"][:10])
-        first_date = date.fromisoformat(first_seen)
-        return (event_date - first_date).days
+        return (date.fromisoformat(event["ts"][:10]) - date.fromisoformat(first_seen)).days
 
     if name == "counterparty.confirmed_fraud":
-        if etype != "TRANSFER":
-            return None
         return event["counterparty"]["account_id"] in confirmed_fraud_payees
 
     if name == "counterparty.mins_since_beneficiary_add":
-        if etype != "TRANSFER":
-            return None
         cust_id = event["customer"]["id"]
-        cp_acc_id = event["counterparty"]["account_id"]
-        for entry in reversed(history):
-            ev = entry.event
-            if ev.get("type") != "BENEFICIARY_ADD":
-                continue
-            if _get_nested(ev, ("customer", "id")) == cust_id and _get_nested(
-                ev, ("beneficiary", "account_id")
-            ) == cp_acc_id:
+        bucket = history.bucket(
+            "BENEFICIARY_ADD", _KEY_BENEFICIARY, _typed_key(event["counterparty"]["account_id"])
+        )
+        for entry in reversed(bucket.by_seq):
+            if _get_nested(entry.event, ("customer", "id")) == cust_id:
                 return (curr_ts_epoch - entry.ts_epoch) // 60
         return None
 
     return None
 
 
+def _latest_match(
+    spec: FeatureSpec, history: History, typed_key: tuple[type, Any]
+) -> HistoryEntry | None:
+    """Latest (highest seq) earlier event of spec's types/key passing its filter."""
+    best: HistoryEntry | None = None
+    for etype in spec.event_types:
+        for entry in reversed(history.bucket(etype, spec.key_path, typed_key).by_seq):
+            if best is not None and entry.seq <= best.seq:
+                break
+            if spec.filter_fn is None or spec.filter_fn(entry.event):
+                best = entry
+                break
+    return best
+
+
 def compute_feature(
     spec: FeatureSpec,
     event: dict[str, Any],
     curr_ts_epoch: int,
-    history: list[HistoryEntry],
+    history: History,
 ) -> Any:
     """Compute a single §2 feature according to §1.6 semantics."""
     curr_key = _get_nested(event, spec.key_path)
     if curr_key is None:
         return None
-    curr_key_typed = (type(curr_key), curr_key)
+    typed_key = _typed_key(curr_key)
 
     if spec.kind == "latest_field":
-        assert spec.target_path is not None
-        for entry in reversed(history):
-            ev = entry.event
-            if ev.get("type") not in spec.event_types:
-                continue
-            if spec.filter_fn is not None and not spec.filter_fn(ev):
-                continue
-            pk = _get_nested(ev, spec.key_path)
-            if pk is None or (type(pk), pk) != curr_key_typed:
-                continue
-            return _get_nested(ev, spec.target_path)
-        return None
+        entry = _latest_match(spec, history, typed_key)
+        return None if entry is None else _get_nested(entry.event, spec.target_path)
 
     if spec.kind == "mins_since":
-        for entry in reversed(history):
-            ev = entry.event
-            if ev.get("type") not in spec.event_types:
-                continue
-            if spec.filter_fn is not None and not spec.filter_fn(ev):
-                continue
-            pk = _get_nested(ev, spec.key_path)
-            if pk is None or (type(pk), pk) != curr_key_typed:
-                continue
-            return (curr_ts_epoch - entry.ts_epoch) // 60
-        return None
+        entry = _latest_match(spec, history, typed_key)
+        return None if entry is None else (curr_ts_epoch - entry.ts_epoch) // 60
 
-    assert spec.window_minutes is not None
     win_start = curr_ts_epoch - spec.window_minutes * 60
+    filter_fn = spec.filter_fn
+    matching: list[dict[str, Any]] = []
+    for etype in spec.event_types:
+        for entry in history.bucket(etype, spec.key_path, typed_key).in_window(win_start, curr_ts_epoch):
+            if filter_fn is None or filter_fn(entry.event):
+                matching.append(entry.event)
+    if spec.include_current and event.get("type") in spec.event_types:
+        if filter_fn is None or filter_fn(event):
+            matching.append(event)
 
-    def _iter_matching():
-        for entry in history:
-            if entry.ts_epoch < win_start or entry.ts_epoch > curr_ts_epoch:
-                continue
-            ev = entry.event
-            if ev.get("type") not in spec.event_types:
-                continue
-            if spec.filter_fn is not None and not spec.filter_fn(ev):
-                continue
-            pk = _get_nested(ev, spec.key_path)
-            if pk is None or (type(pk), pk) != curr_key_typed:
-                continue
-            yield ev
-        if spec.include_current:
-            if event.get("type") in spec.event_types:
-                if spec.filter_fn is None or spec.filter_fn(event):
-                    yield event
+    kind = spec.kind
+    if kind == "count":
+        return len(matching)
 
-    if spec.kind == "count":
-        return sum(1 for _ in _iter_matching())
+    target = spec.target_path
+    if kind == "distinct":
+        return len({_typed_key(v) for ev in matching if (v := _get_nested(ev, target)) is not None})
 
-    if spec.kind == "sum":
-        assert spec.target_path is not None
-        total = 0
-        for ev in _iter_matching():
-            val = _get_nested(ev, spec.target_path)
-            if is_strict_int(val):
-                total += val
-        return total
-
-    if spec.kind == "max":
-        assert spec.target_path is not None
-        best: int | None = None
-        for ev in _iter_matching():
-            val = _get_nested(ev, spec.target_path)
-            if is_strict_int(val):
-                if best is None or val > best:
-                    best = val
-        return best
-
-    if spec.kind == "distinct":
-        assert spec.target_path is not None
-        seen: set[tuple[type, Any]] = set()
-        for ev in _iter_matching():
-            val = _get_nested(ev, spec.target_path)
-            if val is not None:
-                seen.add((type(val), val))
-        return len(seen)
-
+    ints = [v for ev in matching if is_strict_int(v := _get_nested(ev, target))]
+    if kind == "sum":
+        return sum(ints)
+    if kind == "max":
+        return max(ints) if ints else None
     return None
 
 
@@ -682,21 +717,14 @@ def compute_fact_or_feature(
     curr_ts_epoch: int,
     account_balance: int | None,
     confirmed_fraud_payees: set[str],
-    history: list[HistoryEntry],
+    history: History,
 ) -> Any:
     """Compute a fact or feature value for the rule engine or facts payload."""
     if keyword in BUILTIN_FACTS:
         return compute_builtin_fact(
-            keyword,
-            event,
-            curr_ts_epoch,
-            account_balance,
-            confirmed_fraud_payees,
-            history,
+            keyword, event, curr_ts_epoch, account_balance, confirmed_fraud_payees, history
         )
     spec = FEATURE_REGISTRY.get(keyword)
     if spec is not None:
         return compute_feature(spec, event, curr_ts_epoch, history)
-    if keyword in KNOWN_EVENT_FIELDS:
-        return resolve_event_field(event, keyword)
-    return None
+    return resolve_event_field(event, keyword)

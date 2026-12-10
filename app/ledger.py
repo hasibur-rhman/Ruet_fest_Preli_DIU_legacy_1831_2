@@ -6,7 +6,7 @@ import json
 from dataclasses import dataclass, field
 from typing import Any
 
-from app.facts_features import HistoryEntry
+from app.facts_features import History, HistoryEntry
 from app.rule_engine import CompiledRuleset, evaluate_ruleset
 from app.validation import MONEY_IN_TYPES, MONEY_OUT_TYPES, timestamp_to_epoch_seconds
 
@@ -58,7 +58,7 @@ class BankLedger:
     open_holds: dict[int, OpenHold] = field(default_factory=dict)
     transfer_payees_by_seq: dict[int, str] = field(default_factory=dict)
     confirmed_fraud_payees: set[str] = field(default_factory=set)
-    history: list[HistoryEntry] = field(default_factory=list)
+    history: History = field(default_factory=History)
 
     def apply_event(self, event: dict[str, Any]) -> dict[str, Any]:
         """Process a validated, ordered event through the 7-step pipeline."""

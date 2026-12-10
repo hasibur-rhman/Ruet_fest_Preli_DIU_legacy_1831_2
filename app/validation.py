@@ -4,13 +4,11 @@ from __future__ import annotations
 
 import json
 import re
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime
 from typing import Any
 
-DHAKA_TZ = timezone(timedelta(hours=6))
-
-TIMESTAMP_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\+06:00$")
-DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+TIMESTAMP_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\+06:00$", re.ASCII)
+DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$", re.ASCII)
 
 VALID_EVENT_TYPES = frozenset({
     "SESSION_START",
@@ -77,16 +75,15 @@ def parse_dhaka_timestamp(v: Any) -> datetime:
     if type(v) is not str or not TIMESTAMP_RE.match(v):
         raise ValidationError(400, "INVALID_FIELD")
     try:
-        dt = datetime.strptime(v[:19], "%Y-%m-%dT%H:%M:%S")
+        # Regex pins the exact shape; fromisoformat (C-accelerated) checks calendar ranges.
+        return datetime.fromisoformat(v)
     except ValueError as exc:
         raise ValidationError(400, "INVALID_FIELD") from exc
-    return dt.replace(tzinfo=DHAKA_TZ)
 
 
 def timestamp_to_epoch_seconds(ts_str: str) -> int:
     """Convert a validated YYYY-MM-DDTHH:MM:SS+06:00 string to integer epoch seconds."""
-    dt = datetime.strptime(ts_str[:19], "%Y-%m-%dT%H:%M:%S").replace(tzinfo=DHAKA_TZ)
-    return int(dt.timestamp())
+    return int(datetime.fromisoformat(ts_str).timestamp())
 
 
 def parse_calendar_date(v: Any) -> date:

@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import unicodedata
 from dataclasses import dataclass
+from functools import cached_property, lru_cache
 from typing import Any
 
 from app.facts_features import (
     KNOWN_EVENT_FIELDS,
     KNOWN_FACTS_AND_FEATURES,
-    HistoryEntry,
+    History,
     compute_fact_or_feature,
 )
 from app.validation import is_strict_int
@@ -83,6 +84,19 @@ class CompiledRuleset:
             rules=sorted_rules,
         )
 
+    @cached_property
+    def enabled_rules(self) -> tuple[CompiledRule, ...]:
+        return tuple(r for r in self.rules if r.enabled)
+
+    @cached_property
+    def referenced_keywords(self) -> tuple[tuple[str, ...], tuple[str, ...]]:
+        """(sorted facts/features reported in `facts`, other referenced keywords)."""
+        facts: set[str] = set()
+        all_keys: set[str] = set()
+        for rule in self.enabled_rules:
+            _collect_ast_keywords(rule.when, facts, all_keys)
+        return tuple(sorted(facts)), tuple(sorted(all_keys - facts))
+
 
 @dataclass(frozen=True)
 class RuleEvalResult:
@@ -113,6 +127,11 @@ def _collect_ast_keywords(node: dict[str, Any], out_facts: set[str], out_all_key
         return
     if "not" in node:
         _collect_ast_keywords(node["not"], out_facts, out_all_keys)
+
+
+@lru_cache(maxsize=4096)
+def _nfc_lower(text: str) -> str:
+    return unicodedata.normalize("NFC", text).lower()
 
 
 def _strict_json_eq(a: Any, b: Any) -> bool:
@@ -173,13 +192,8 @@ def eval_condition(node: dict[str, Any], values: dict[str, Any]) -> bool:
     if op == "contains_any":
         if type(fact_val) is not str or type(target) is not list:
             return False
-        norm_fact = unicodedata.normalize("NFC", fact_val).lower()
-        for elem in target:
-            if type(elem) is str:
-                norm_elem = unicodedata.normalize("NFC", elem).lower()
-                if norm_elem in norm_fact:
-                    return True
-        return False
+        norm_fact = _nfc_lower(fact_val)
+        return any(type(elem) is str and _nfc_lower(elem) in norm_fact for elem in target)
 
     return False
 
@@ -190,46 +204,23 @@ def evaluate_ruleset(
     curr_ts_epoch: int,
     account_balance: int | None,
     confirmed_fraud_payees: set[str],
-    history: list[HistoryEntry],
+    history: History,
 ) -> RuleEvalResult:
     """Compute required facts/features and evaluate all enabled rules in order."""
-    enabled_rules = [r for r in ruleset.rules if r.enabled]
+    enabled_rules = ruleset.enabled_rules
+    fact_keywords, other_keywords = ruleset.referenced_keywords
 
-    collected_facts: set[str] = set()
-    all_referenced: set[str] = set()
-    for rule in enabled_rules:
-        _collect_ast_keywords(rule.when, collected_facts, all_referenced)
-
-    # Compute values for facts response (only built-in facts + §2 features)
-    # and also resolve event.* fields needed during evaluation.
-    facts_output: dict[str, Any] = {}
-    eval_values: dict[str, Any] = {}
-
-    for kw in sorted(collected_facts):
-        val = compute_fact_or_feature(
-            kw,
-            event,
-            curr_ts_epoch,
-            account_balance,
-            confirmed_fraud_payees,
-            history,
+    def compute(kw: str) -> Any:
+        return compute_fact_or_feature(
+            kw, event, curr_ts_epoch, account_balance, confirmed_fraud_payees, history
         )
-        facts_output[kw] = val
-        eval_values[kw] = val
 
-    for kw in all_referenced:
-        if kw not in eval_values:
-            if kw in KNOWN_EVENT_FIELDS:
-                eval_values[kw] = compute_fact_or_feature(
-                    kw,
-                    event,
-                    curr_ts_epoch,
-                    account_balance,
-                    confirmed_fraud_payees,
-                    history,
-                )
-            else:
-                eval_values[kw] = None
+    # `facts` in the response holds only built-in facts + §2 features (sorted);
+    # event.* fields resolve for evaluation, unknown keywords evaluate as missing.
+    facts_output: dict[str, Any] = {kw: compute(kw) for kw in fact_keywords}
+    eval_values: dict[str, Any] = dict(facts_output)
+    for kw in other_keywords:
+        eval_values[kw] = compute(kw) if kw in KNOWN_EVENT_FIELDS else None
 
     matched_rules: list[str] = []
     matched_objs: list[CompiledRule] = []
